@@ -71,8 +71,12 @@ COURSE_DIR = _find_course_dir(PACKAGE_DIR)
 _debug(f"module import: package_dir={PACKAGE_DIR}, course_dir={COURSE_DIR}")
 
 from .proof_yaml_parser import Blank, Distractor, Proof, loads
+from .proof_yaml_parser.parameters import PARAMETER_REFERENCE, literal_spans
 
 TEMPLATE_FILE = PACKAGE_DIR / "pl-proof-yaml.mustache"
+_RAW_HTML_ELEMENTS = frozenset(
+    {"iframe", "noembed", "noframes", "noscript", "plaintext", "script", "style", "xmp"}
+)
 _ELEMENT_CONTROLLERS: dict[str, ModuleType] = {}
 
 REQUIRED_ATTRIBS = ("answers-name",)
@@ -176,24 +180,97 @@ def _load_proofs(element: Any, data: dict[str, Any]) -> list[Proof]:
     raise ValueError("pl-proof-yaml requires either 'proof-file' or 'proof-dir'.")
 
 
+def _parameter_text(path: str, params: dict[str, Any], field: str) -> str:
+    value: Any = params
+    for key in path.split("."):
+        if not isinstance(value, dict) or key not in value:
+            raise ValueError(f"Unknown proof parameter 'params.{path}' in {field}.")
+        value = value[key]
+    if not isinstance(value, (str, int, float, bool)):
+        raise ValueError(f"Proof parameter 'params.{path}' in {field} must be a scalar.")
+    return str(value)
+
+
+def _interpolate_params(
+    text: str,
+    params: dict[str, Any] | None,
+    field: str,
+    start: int = 0,
+    end: int | None = None,
+) -> str:
+    if params is None:
+        return text[start:end]
+
+    parts: list[str] = []
+    # Match against the full source so a blank boundary cannot change which braces match.
+    for match in PARAMETER_REFERENCE.finditer(text, start):
+        if end is not None and match.end() > end:
+            break
+        parts.append(text[start : match.start()])
+        parts.append(_parameter_text(match[1], params, field))
+        start = match.end()
+    parts.append(text[start:end])
+    return "".join(parts)
+
+
+def _interpolate_problem(problem: str, params: dict[str, Any]) -> str:
+    if not PARAMETER_REFERENCE.search(problem):
+        return problem
+
+    fragment = lxml.html.fragment_fromstring(problem, create_parent=True)
+
+    def interpolate_text(node: lxml.html.HtmlElement) -> None:
+        if not isinstance(node.tag, str) or node.tag in _RAW_HTML_ELEMENTS:
+            return
+        if node.text:
+            node.text = _interpolate_params(node.text, params, "problem statement")
+        for child in node:
+            interpolate_text(child)
+            if child.tail:
+                child.tail = _interpolate_params(child.tail, params, "problem statement")
+
+    interpolate_text(fragment)
+    return pl.inner_html(fragment)
+
+
 def _line_parts_with_dropdowns(
-    step: str, blanks: tuple[Blank, ...], dropdowns: list[BlankDropdown]
+    step: str,
+    blanks: tuple[Blank, ...],
+    dropdowns: list[BlankDropdown],
+    *,
+    params: dict[str, Any] | None,
+    tag: str,
 ) -> tuple[dict[str, Any], ...]:
     parts: list[dict[str, Any]] = []
-    remaining = step
+    field = f"{tag} step"
+    spans = (
+        tuple(literal_spans(step, interpolate_params=params is not None))
+        if blanks
+        else ()
+    )
+    start = 0
+
+    def find_marker(marker: str) -> int:
+        for left, right in spans:
+            if (index := step.find(marker, max(start, left), right)) != -1:
+                return index
+        return -1
+
     for blank, dropdown in zip(blanks, dropdowns, strict=True):
-        blank_id = str(blank.id)
-        marker = blank_id if blank_id in remaining else "BLANK"
-        before, separator, after = remaining.partition(marker)
-        if separator:
-            parts.append({"text": before})
-            parts.append({"dropdown": _dropdown_context(dropdown)})
-            remaining = after
+        marker = str(blank.id)
+        index = find_marker(marker)
+        if index == -1:
+            marker = "BLANK"
+            index = find_marker(marker)
+        if index == -1:
+            parts.append({"text": _interpolate_params(step, params, field, start)})
+            start = len(step)
         else:
-            parts.append({"text": remaining})
-            remaining = ""
-    if remaining:
-        parts.append({"text": remaining})
+            parts.append({"text": _interpolate_params(step, params, field, start, index)})
+            parts.append({"dropdown": _dropdown_context(dropdown)})
+            start = index + len(marker)
+    if start < len(step):
+        parts.append({"text": _interpolate_params(step, params, field, start)})
     return tuple(parts)
 
 
@@ -206,17 +283,23 @@ def _blank_answers_name(answers_name: str, line_tag: str, blank: Blank) -> str:
     return f"{answers_name}-{line_tag}-{blank_tag}"
 
 
-def _dedupe_choices(blank: Blank) -> tuple[dict[str, str], ...]:
+def _dedupe_choices(
+    blank: Blank, params: dict[str, Any] | None, label: str
+) -> tuple[dict[str, str], ...]:
     choices: list[dict[str, str]] = []
     seen: set[str] = set()
     for value, correct in (
         (blank.correct, True),
         *((x, False) for x in blank.incorrect),
     ):
-        if value in seen:
+        field = f"{label} {'correct' if correct else 'incorrect'} choice"
+        text = _interpolate_params(value, params, field)
+        # Multiple choice treats surrounding whitespace as insignificant.
+        key = text.strip() if params is not None else text
+        if key in seen:
             continue
-        seen.add(value)
-        choices.append({"text": value, "correct": "true" if correct else "false"})
+        seen.add(key)
+        choices.append({"text": text, "correct": "true" if correct else "false"})
     return tuple(choices)
 
 
@@ -235,12 +318,31 @@ def _dropdown_width_ch(choices: tuple[dict[str, str], ...]) -> int:
 
 
 def _make_blocks_and_dropdowns(
-    theorem: Proof, answers_name: str
+    theorem: Proof, answers_name: str, params: dict[str, Any] | None = None
 ) -> tuple[list[Block], list[BlankDropdown]]:
     tags_by_id = {line.id: _line_tag(line.id) for line in theorem.lines}
     blocks: list[Block] = []
     dropdowns: list[BlankDropdown] = []
     has_unpaired_distractors = bool(theorem.distractors)
+
+    def make_dropdowns(
+        blanks: tuple[Blank, ...], tag: str, *, allow_blank: bool
+    ) -> list[BlankDropdown]:
+        result: list[BlankDropdown] = []
+        for blank in blanks:
+            label = f"{tag}:{blank.id}"
+            choices = _dedupe_choices(blank, params, label)
+            result.append(
+                BlankDropdown(
+                    answers_name=_blank_answers_name(answers_name, tag, blank),
+                    label=label,
+                    width_ch=_dropdown_width_ch(choices),
+                    choices=choices,
+                    allow_blank=allow_blank,
+                )
+            )
+        dropdowns.extend(result)
+        return result
 
     def append_distractor(
         distractor: Distractor,
@@ -249,21 +351,17 @@ def _make_blocks_and_dropdowns(
         *,
         allow_blank: bool = False,
     ) -> None:
-        distractor_dropdowns = [
-            BlankDropdown(
-                answers_name=_blank_answers_name(answers_name, tag, blank),
-                label=f"{tag}:{blank.id}",
-                width_ch=_dropdown_width_ch(choices := _dedupe_choices(blank)),
-                choices=choices,
-                allow_blank=allow_blank,
-            )
-            for blank in distractor.blanks
-        ]
-        dropdowns.extend(distractor_dropdowns)
+        distractor_dropdowns = make_dropdowns(
+            distractor.blanks, tag, allow_blank=allow_blank
+        )
         blocks.append(
             Block(
                 parts=_line_parts_with_dropdowns(
-                    distractor.step, distractor.blanks, distractor_dropdowns
+                    distractor.step,
+                    distractor.blanks,
+                    distractor_dropdowns,
+                    params=params,
+                    tag=tag,
                 ),
                 correct=False,
                 tag=tag,
@@ -275,21 +373,13 @@ def _make_blocks_and_dropdowns(
     for line in theorem.lines:
         line_tag = tags_by_id[line.id]
         group_allows_blank = has_unpaired_distractors or bool(line.distractors)
-        line_dropdowns = [
-            BlankDropdown(
-                answers_name=_blank_answers_name(answers_name, line_tag, blank),
-                label=f"{line_tag}:{blank.id}",
-                width_ch=_dropdown_width_ch(choices := _dedupe_choices(blank)),
-                choices=choices,
-                allow_blank=group_allows_blank,
-            )
-            for blank in line.blanks
-        ]
-        dropdowns.extend(line_dropdowns)
+        line_dropdowns = make_dropdowns(
+            line.blanks, line_tag, allow_blank=group_allows_blank
+        )
         blocks.append(
             Block(
                 parts=_line_parts_with_dropdowns(
-                    line.step, line.blanks, line_dropdowns
+                    line.step, line.blanks, line_dropdowns, params=params, tag=line_tag
                 ),
                 correct=True,
                 tag=line_tag,
@@ -476,7 +566,8 @@ def _build_parts(
 
     answers_name = cast(str, _get_string_attrib(element, "answers-name"))
     theorem = proofs[proof_index]
-    blocks, dropdowns = _make_blocks_and_dropdowns(theorem, answers_name)
+    params = data.get("params", {}) if theorem.interpolate_params else None
+    blocks, dropdowns = _make_blocks_and_dropdowns(theorem, answers_name, params)
     correct_count = sum(1 for block in blocks if block.correct)
     _debug(
         f"selected proof problem={theorem.problem!r}; "
@@ -528,6 +619,8 @@ def _build_parts(
         if pl.get_boolean_attrib(element, "hide-problem-statement", False)
         else theorem.problem
     )
+    if problem_statement is not None and params is not None:
+        problem_statement = _interpolate_problem(problem_statement, params)
     return order_blocks_html, dropdowns, problem_statement
 
 

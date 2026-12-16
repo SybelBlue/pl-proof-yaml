@@ -22,6 +22,7 @@ from .errors import (
     source_path_ctxt,
     with_err_context,
 )
+from .parameters import PARAMETER_REFERENCE, literal_spans
 from .types import (
     Blank,
     DefDict,
@@ -86,8 +87,13 @@ def _extract_identifiers_from_texts(*texts: str) -> list[str]:
     return identifiers
 
 
-def extract_line_identifiers(step: str, blanks: Iterable[Blank]) -> list[str]:
-    return _extract_identifiers_from_texts(step, *(blank.correct for blank in blanks))
+def extract_line_identifiers(
+    step: str, blanks: Iterable[Blank], *, interpolate_params: bool = False
+) -> list[str]:
+    texts = (step, *(blank.correct for blank in blanks))
+    if interpolate_params:
+        texts = tuple(PARAMETER_REFERENCE.sub(" ", text) for text in texts)
+    return _extract_identifiers_from_texts(*texts)
 
 
 def _split_comma_separated[T](
@@ -557,7 +563,13 @@ def legacy_proofs_to_dataclasses(proofs):
     return [_legacy_to_dataclass(p) for p in proofs]
 
 
-def _parse_remainder_as_blanks(step: str, line_yaml: YamlDict):
+def _parse_remainder_as_blanks(
+    step: str, line_yaml: YamlDict, *, interpolate_params: bool
+) -> tuple[Blank, ...]:
+    literal_parts = tuple(
+        step[start:end]
+        for start, end in literal_spans(step, interpolate_params=interpolate_params)
+    )
     if "correct" in line_yaml or "incorrect" in line_yaml:
         if "correct" not in line_yaml:
             raise ParseError("Cannot have `incorrect` without `correct`")
@@ -565,7 +577,7 @@ def _parse_remainder_as_blanks(step: str, line_yaml: YamlDict):
             raise ParseError(
                 "Top-level `correct`/`incorrect` cannot be mixed with `blanks`."
             )
-        if step.count("BLANK") != 1:
+        if sum(part.count("BLANK") for part in literal_parts) != 1:
             raise ParseError(
                 "Top-level `correct`/`incorrect` can only be used when the step has exactly one BLANK."
             )
@@ -590,7 +602,14 @@ def _parse_remainder_as_blanks(step: str, line_yaml: YamlDict):
     raw_blanks.pop("__linespan__", None)
     if not raw_blanks:
         raise ParseError("`blanks` must define at least one named blank.")
-    return tuple(_parse_blank(id, value) for id, value in raw_blanks.items())
+    blanks = tuple(_parse_blank(id, value) for id, value in raw_blanks.items())
+    for blank in blanks:
+        marker = str(blank.id)
+        if not any(marker in part for part in literal_parts):
+            raise ParseError(
+                f"The step doesn't have {marker} but blank data was given for it."
+            )
+    return blanks
 
 
 def _apply_line_defaults(
@@ -627,7 +646,9 @@ def _expect_line_collection(value: YamlValue, *, kind: str) -> YamlIterable:
 
 
 @with_err_context(label_template="Distractor {id}")
-def _parse_distractor(id: YamlKey, value: YamlValue) -> Distractor:
+def _parse_distractor(
+    id: YamlKey, value: YamlValue, *, interpolate_params: bool
+) -> Distractor:
     if isinstance(value, str):
         return Distractor(step=value)
     if not isinstance(value, dict):
@@ -635,17 +656,21 @@ def _parse_distractor(id: YamlKey, value: YamlValue) -> Distractor:
 
     (step,) = _require(value, "step", kind="distractor")
     step = str(step)
-    blanks = _parse_remainder_as_blanks(step, value)
-    _check_blanks(step, blanks)
+    blanks = _parse_remainder_as_blanks(
+        step, value, interpolate_params=interpolate_params
+    )
     return Distractor(step=step, blanks=blanks)
 
 
-def _parse_distractors(value: YamlValue, *, kind: str) -> tuple[Distractor, ...]:
+def _parse_distractors(
+    value: YamlValue, *, kind: str, interpolate_params: bool
+) -> tuple[Distractor, ...]:
     if not isinstance(value, list):
         raise BadTypeError(list, type(value), kind=kind)
 
     return tuple(
-        _parse_distractor(index, item) for index, item in enumerate(value, start=1)
+        _parse_distractor(index, item, interpolate_params=interpolate_params)
+        for index, item in enumerate(value, start=1)
     )
 
 
@@ -677,15 +702,6 @@ def _parse_defines(_line_id: YamlKey, raw_defines: YamlValue) -> tuple[str, ...]
     return tuple(dict.fromkeys(_parse_define_value(raw_defines)))
 
 
-def _check_blanks(step_str: str, blanks: Iterable[Blank]) -> None:
-    for b in blanks:
-        blank_stub = str(b.id)
-        if blank_stub not in step_str:
-            raise ParseError(
-                f"The step doesn't have {blank_stub} but blank data was given for it."
-            )
-
-
 @with_err_context(label_template="Proof Line {id}")
 def _parse_line(
     id: YamlKey,
@@ -694,6 +710,8 @@ def _parse_line(
     defined_vars: DefDict,
     inherited_depends: set[LineId],
     default_line_yaml: YamlDict | None,
+    *,
+    interpolate_params: bool,
 ) -> Line:
     line_yaml = _apply_line_defaults(line_yaml, default_line_yaml)
 
@@ -717,10 +735,13 @@ def _parse_line(
         raw_defines = raw_label
     raw_depends_lineno = linespan(raw_depends)
 
-    blanks = _parse_remainder_as_blanks(step, line_yaml)
-    _check_blanks(step, blanks)
+    blanks = _parse_remainder_as_blanks(
+        step, line_yaml, interpolate_params=interpolate_params
+    )
 
-    uses = tuple(extract_line_identifiers(step, blanks))
+    uses = tuple(
+        extract_line_identifiers(step, blanks, interpolate_params=interpolate_params)
+    )
 
     inferred_defines = tuple(
         identifier for identifier in uses if identifier not in defined_vars
@@ -789,7 +810,11 @@ def _parse_line(
     distractors = (
         ()
         if raw_distractors is None
-        else _parse_distractors(raw_distractors, kind="line distractors")
+        else _parse_distractors(
+            raw_distractors,
+            kind="line distractors",
+            interpolate_params=interpolate_params,
+        )
     )
     return Line(
         id=id,
@@ -814,6 +839,8 @@ def _parse_subgoal(
     inherited_depends: set[LineId],
     default_line_yaml: YamlDict | None,
     parent_id: LineId | None = None,
+    *,
+    interpolate_params: bool,
 ) -> None:
     if "step" in subgoal_yaml:
         nested_lines = subgoal_yaml.pop("subgoal")
@@ -845,6 +872,7 @@ def _parse_subgoal(
         defined_vars,
         inherited_depends,
         default_line_yaml=None,
+        interpolate_params=interpolate_params,
     )
     line_map[header_line.id] = header_line
     for identifier in header_line.defines:
@@ -859,6 +887,7 @@ def _parse_subgoal(
         nested_inherited_depends,
         default_line_yaml,
         parent_id=header_line.id,
+        interpolate_params=interpolate_params,
     )
 
     nested_line_ids = tuple(
@@ -880,6 +909,8 @@ def _parse_lines_into(
     inherited_depends: set[LineId],
     default_line_yaml: YamlDict | None,
     parent_id: LineId | None = None,
+    *,
+    interpolate_params: bool,
 ) -> None:
     local_inherited_depends = set(inherited_depends)
     for line_id, line_yaml in keyed_iter(lines):
@@ -895,6 +926,7 @@ def _parse_lines_into(
                 local_inherited_depends,
                 default_line_yaml,
                 parent_id=parent_id,
+                interpolate_params=interpolate_params,
             )
             continue
 
@@ -905,6 +937,7 @@ def _parse_lines_into(
             defined_vars,
             local_inherited_depends,
             default_line_yaml,
+            interpolate_params=interpolate_params,
         )
 
         line_map[line.id] = line
@@ -944,6 +977,9 @@ def _parse_proof(
         raise BadTypeError(dict, type(yaml), kind="proof")
 
     problem, lines = _require(yaml, "problem", "lines", kind="proof")
+    interpolate_params = yaml.pop("interpolate-params", False)
+    if not isinstance(interpolate_params, bool):
+        raise BadTypeError(bool, type(interpolate_params), kind="interpolate-params")
     _ = linespan(lines)
     lines = _expect_line_collection(lines, kind="lines")
     if warn_keyed_lines and isinstance(lines, dict):
@@ -964,7 +1000,11 @@ def _parse_proof(
     distractors = (
         ()
         if raw_distractors is None
-        else _parse_distractors(raw_distractors, kind="proof distractors")
+        else _parse_distractors(
+            raw_distractors,
+            kind="proof distractors",
+            interpolate_params=interpolate_params,
+        )
     )
 
     line_map: OrderedDict[LineId, Line] = OrderedDict()
@@ -975,6 +1015,7 @@ def _parse_proof(
         defs,
         inherited_depends=set(),
         default_line_yaml=default_line_yaml,
+        interpolate_params=interpolate_params,
     )
 
     lines = _prune_impossible_alternatives(line_map.values())
@@ -985,6 +1026,7 @@ def _parse_proof(
         lines=lines,
         hint=str(yaml.get("hint", "")),
         distractors=distractors,
+        interpolate_params=interpolate_params,
     )
 
 
@@ -1021,6 +1063,7 @@ def _parse_loaded_proof_database(loaded: YamlValue, path: Path) -> list[Proof]:
     warn_keyed_lines = _has_proof_suffix(path)
 
     if isinstance(loaded, dict):
+        _ = linespan(loaded)
         return [
             _parse_proof(k, v, warn_keyed_lines=warn_keyed_lines)
             for k, v in loaded.items()

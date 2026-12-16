@@ -316,6 +316,8 @@ def _theorems_to_lint(data: Any, path: Path) -> list[dict[str, Any]]:
         return data
     if isinstance(data, dict) and path.name.endswith((".proof", ".proof.yaml")):
         return [data]
+    if isinstance(data, dict) and path.name.endswith((".proofs", ".proofs.yaml")):
+        return list(data.values())
     if isinstance(data, dict) and path.name.endswith((".manifest", ".manifest.yaml")):
         return []
     raise SystemExit(

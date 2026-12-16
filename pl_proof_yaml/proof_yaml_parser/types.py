@@ -91,6 +91,7 @@ class Proof:
     lines: list[Line] = field(default_factory=list)
     hint: str = ""
     distractors: tuple[Distractor, ...] = field(default_factory=tuple)
+    interpolate_params: bool = False
 
     @property
     def subgoals(self) -> list[Line]:
