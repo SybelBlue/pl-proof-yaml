@@ -329,6 +329,34 @@ An assessment preference can choose the path dynamically:
 <pl-proof-yaml answers-name="proof" proof-file="{{preferences.proof_file}}"></pl-proof-yaml>
 ```
 
+### Using generated values in a proof
+
+Set `interpolate-params: true` on a proof to use values from the question's `generate()` function in its statement, steps, distractors, and dropdown choices.
+
+```yaml
+interpolate-params: true
+problem: 'Prove that ${{ params.even_number.n }}$ is even.'
+lines:
+  - step: 'Dividing ${{ params.even_number.n }}$ by $2$ gives BLANK.'
+    correct: '{{ params.even_number.half }}'
+    incorrect: '{{ params.even_number.next }}'
+  - step: 'The quotient is an integer, so ${{ params.even_number.n }}$ is even.'
+    depends: 1
+```
+
+```python
+import random
+
+
+def generate(data):
+    half = random.randint(2, 12)
+    data["params"]["even_number"] = {"n": 2 * half, "half": half, "next": half + 1}
+```
+
+References use `{{ params.name }}` or a dotted path through nested mappings. Values can be strings, numbers, or booleans. PrairieLearn reports missing values and non-scalar values during variant preparation. Use ordinary text positions in the HTML of a problem statement. Quote YAML values that begin with a reference, and leave space between a reference and surrounding TeX braces, as in `\frac{ {{ params.n }} }{2}`.
+
+The proof uses the same lines, blanks, and dependencies for every variant. Use a line reference or an explicit `defines` name for a dependency on a line that introduces a generated symbol. Choose parameter keys distinct from the element's `answers-name` and generated dropdown answer names. For variants that use different proof structures, select a proof with `proof-file` or `proof-index`.
+
 ### Element attributes
 
 The most commonly used attributes are:

@@ -18,11 +18,13 @@ def _render(
     *,
     attributes: str = "",
     proof_file: str = "proofs/example.proof",
+    params: dict[str, object] | None = None,
 ):
     """Render a proof from an isolated, course-shaped filesystem."""
     fs.add_real_directory(MODULE_PATH.parent, read_only=True)
     fs.create_file(f"/course/serverFilesCourse/{proof_file}", contents=source)
     data = {
+        "params": params if params is not None else {},
         "options": {
             "server_files_course_path": "/course/serverFilesCourse",
             "client_files_course_path": "/course/clientFilesCourse",
@@ -258,6 +260,147 @@ lines:
     answer = root.xpath(".//pl-order-blocks/pl-answer")[0]
     assert answer.xpath(".//em") == []
     assert "Use <em>literal markup</em> & finish." in answer.text_content()
+
+
+@pytest.mark.parametrize(("symbol", "number"), [("x", 6), ("y", 12)])
+def test_render_parameterized_proof_keeps_dependencies_and_blanks(
+    fs: FakeFilesystem, symbol: str, number: int
+):
+    markup = "x < y & <em>literal text</em>"
+    root = _render(
+        fs,
+        r"""interpolate-params: true
+problem: Find <strong>{{ params.label }}</strong> for ${{ params.symbol }}$.
+lines:
+  - step: 'Introduce ${{ params.symbol }}$ for {{ params.FACT }} and choose FACT.'
+    defines: subject
+    blanks:
+      FACT:
+        correct: '${{ params.equations.correct }}$'
+        incorrect:
+          - '${{ params.equations.duplicate }}$ '
+          - '${{ params.equations.incorrect }}$'
+    distractors:
+      - 'Skip {{ params.label }}.'
+  - step: 'Using {{ params.BLANK }}, set $p$ to BLANK.'
+    depends: subject
+    correct: '{{ params.number }}'
+    incorrect: '{{ params.other }}'
+  - step: 'Conclude with $\frac{ {{ params.number }} }{2}$.'
+    depends: $p$
+distractors:
+  - 'Assume {{ params.other }}.'
+""",
+        params={
+            "symbol": symbol,
+            "number": number,
+            "other": number + 2,
+            "label": markup,
+            "FACT": "literal FACT",
+            "BLANK": "literal BLANK",
+            "equations": {
+                "correct": f"{symbol}=7",
+                "duplicate": f"{symbol}=7",
+                "incorrect": f"{symbol}<9",
+            },
+        },
+    )
+
+    assert root.xpath(".//strong")[0].text == markup
+    assert root.xpath(".//em") == []
+    first, paired, second, third, global_distractor = root.xpath(
+        ".//pl-order-blocks/pl-answer"
+    )
+    assert [first.get("tag"), second.get("tag"), third.get("tag")] == [
+        "line-1", "line-2", "line-3"
+    ]
+    assert second.get("depends") == "line-1"
+    assert third.get("depends") == "line-2"
+    assert f"Introduce ${symbol}$ for literal FACT and choose" in first.text_content()
+    assert "Using literal BLANK, set $p$ to" in second.text_content()
+    assert rf"\frac{{ {number} }}{{2}}" in third.text_content()
+    assert f"Skip {markup}." in paired.text_content()
+    assert f"Assume {number + 2}." in global_distractor.text_content()
+    named, shorthand = root.xpath(".//pl-multiple-choice")
+    assert named.get("answers-name") == "proof-line-1-FACT"
+    assert shorthand.get("answers-name") == "proof-line-2-BLANK"
+    assert [(choice.text, choice.get("correct")) for choice in named] == [
+        (f"${symbol}=7$", "true"),
+        (f"${symbol}<9$", "false"),
+    ]
+    assert [choice.text for choice in shorthand] == [str(number), str(number + 2)]
+
+
+def test_render_only_interpolates_the_selected_proof_when_enabled(fs: FakeFilesystem):
+    root = _render(
+        fs,
+        """template:
+  interpolate-params: true
+  problem: 'Missing {{ params.unused }}.'
+  lines: [Unused line]
+literal:
+  problem: Claim
+  lines:
+    - 'Use {{ params.value }}.'
+""",
+        proof_file="proofs/example.proofs",
+        attributes='proof-index="1"',
+        params={"value": 7},
+    )
+    line = root.xpath(".//pl-order-blocks/pl-answer")[0]
+    assert "Use {{ params.value }}." in line.text_content()
+
+
+def test_render_interpolates_once_and_skips_a_hidden_problem(fs: FakeFilesystem):
+    root = _render(
+        fs,
+        """interpolate-params: true
+problem: 'Missing {{ params.hidden }}.'
+lines:
+  - 'Use {{ params.value }}.'
+""",
+        attributes='hide-problem-statement="true"',
+        params={"value": "{{ params.missing }}"},
+    )
+    line = root.xpath(".//pl-order-blocks/pl-answer")[0]
+    assert "Use {{ params.missing }}." in line.text_content()
+    assert not root.xpath('.//*[@class="problem-statement mb-3"]')
+
+
+@pytest.mark.parametrize(
+    ("proof", "params", "message"),
+    [
+        (
+            "problem: 'Missing {{ params.value }}.'\nlines: [A line]\n",
+            {},
+            r"Unknown proof parameter 'params.value' in problem statement",
+        ),
+        (
+            "problem: Claim\nlines:\n  - 'Use {{ params.nested.value }}.'\n",
+            {"nested": {"value": [7]}},
+            r"'params.nested.value' in line-1 step must be a scalar",
+        ),
+        (
+            "problem: Claim\nlines:\n  - step: Choose BLANK.\n    correct: '{{ params.value }}'\n",
+            {"value": None},
+            r"'params.value' in line-1:BLANK correct choice must be a scalar",
+        ),
+    ],
+)
+def test_invalid_proof_params_fail_during_prepare(fs: FakeFilesystem, proof, params, message):
+    fs.add_real_directory(MODULE_PATH.parent, read_only=True)
+    fs.create_file(
+        "/course/serverFilesCourse/example.proof",
+        contents="interpolate-params: true\n" + proof,
+    )
+    with pytest.raises(ValueError, match=message):
+        pl_proof_yaml.prepare(
+            '<pl-proof-yaml answers-name="proof" proof-file="example.proof"></pl-proof-yaml>',
+            {
+                "params": params,
+                "options": {"server_files_course_path": "/course/serverFilesCourse"},
+            },
+        )
 
 
 def test_render_respects_proof_index_visibility_and_forwarded_options(

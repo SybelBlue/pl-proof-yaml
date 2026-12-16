@@ -40,6 +40,11 @@
           "description": "Statement of the theorem to prove.",
           "type": "string"
         },
+        "interpolate-params": {
+          "description": "Substitute scalar PrairieLearn question parameters in the proof's displayed text and choices.",
+          "type": "boolean",
+          "default": false
+        },
         "hint": {
           "description": "Optional hint shown with the proof.",
           "type": "string"
