@@ -22,6 +22,12 @@
       "type": "string",
       "enum": ["none", "first-wrong", "first-wrong-verbose"]
     },
+    "grade-as-one": {
+      "default": "false",
+      "type": "string",
+      "format": "boolean",
+      "description": "Use one weighted proof score that requires correct dropdown answers on submitted blocks."
+    },
     "grading-method": {
       "default": "dag",
       "type": "string",
