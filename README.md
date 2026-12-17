@@ -368,6 +368,7 @@ The most commonly used attributes are:
 | `proof-dir`              | Path to a directory of proofs.                                                                 | none                |
 | `directory`              | PrairieLearn directory against which the path is resolved.                                     | `serverFilesCourse` |
 | `proof-index`            | Zero-based proof selected from the loaded results.                                             | `0`                 |
+| `grade-as-one`           | Count the ordering and its dropdown answers as one weighted proof score.                       | `false`             |
 | `grading-method`         | Ordering strategy passed to `pl-order-blocks`; use `dag` for dependency-aware grading.         | `dag`               |
 | `source-blocks-order`    | Initial ordering of the available lines.                                                       | `random-sections`   |
 | `partial-credit`         | Partial-credit strategy passed to `pl-order-blocks`.                                           | element default     |
@@ -378,6 +379,8 @@ The most commonly used attributes are:
 | `hide-problem-statement` | If `true`, do not render the YAML `problem`; useful when `question.html` states it separately. | `false`             |
 
 The element also forwards `weight`, `inline`, `display-blocks`, and `allow-blank` to `pl-order-blocks`. See the PrairieLearn `pl-order-blocks` documentation for the accepted values and grading details of forwarded attributes.
+
+By default, dropdown answers contribute their own scores. With `grade-as-one="true"`, `weight` applies to the whole proof. The proof earns its ordering score, including any `partial-credit="lcs"`, when every dropdown on the submitted blocks is correct. A wrong dropdown on a submitted block makes the proof score zero. Dropdowns on blocks left in the source area are ignored, and an unanswered dropdown on a submitted block makes the submission invalid.
 
 ### Authoring recommendations
 

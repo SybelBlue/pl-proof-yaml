@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import reprlib
 import sys
@@ -85,6 +86,7 @@ OPTIONAL_ATTRIBS = (
     "proof-file",
     "proof-dir",
     "proof-index",
+    "grade-as-one",
     "grading-method",
     "source-blocks-order",
     "partial-credit",
@@ -437,7 +439,7 @@ def _render_multiple_choice(dropdown: BlankDropdown) -> str:
 def _selected_dropdown_answer_names(
     selected_blocks: object, dropdowns: list[BlankDropdown]
 ) -> set[str]:
-    if not isinstance(selected_blocks, list):
+    if not dropdowns or not isinstance(selected_blocks, list):
         return set()
 
     known_names = {dropdown.answers_name for dropdown in dropdowns}
@@ -459,18 +461,33 @@ def _selected_dropdown_answer_names(
 
 
 def _validate_selected_dropdowns(
-    answers_name: str, dropdowns: list[BlankDropdown], data: dict[str, Any]
+    answers_name: str, selected_names: set[str], data: dict[str, Any]
 ) -> None:
     if answers_name in data["format_errors"]:
         return
 
-    selected_names = _selected_dropdown_answer_names(
-        data["submitted_answers"].get(answers_name), dropdowns
-    )
     if any(not data["submitted_answers"].get(name) for name in selected_names):
         data["format_errors"][answers_name] = (
             "All selection boxes in the submitted blocks must have an answer."
         )
+
+
+def _whole_proof_dropdown_names(
+    element: lxml.html.HtmlElement,
+    answers_name: str,
+    selected_blocks: list[dict[str, Any]],
+    dropdowns: list[BlankDropdown],
+    data: dict[str, Any],
+) -> set[str]:
+    if _get_string_attrib(element, "grading-method") == "unordered":
+        # The unordered grader identifies blocks by UUID, so use the prepared HTML.
+        selected_uuids = {block["uuid"] for block in selected_blocks}
+        selected_blocks = [
+            block
+            for block in data["params"][answers_name]
+            if block["uuid"] in selected_uuids
+        ]
+    return _selected_dropdown_answer_names(selected_blocks, dropdowns)
 
 
 def _find_element_controller(element_name: str) -> Path:
@@ -549,10 +566,8 @@ def _load_element_controller(element_name: str) -> ModuleType:
 
 @_with_debug_logging
 def _build_parts(
-    element_html: str | bytes, data: dict[str, Any]
+    element: lxml.html.HtmlElement, data: dict[str, Any]
 ) -> tuple[str, list[BlankDropdown], str | None]:
-    _debug(f"build called with element_html={element_html!r}")
-    element = lxml.html.fragment_fromstring(element_html)
     pl.check_attribs(element, list(REQUIRED_ATTRIBS), list(OPTIONAL_ATTRIBS))
     _debug(f"attributes after parse: {dict(element.attrib)}")
 
@@ -626,7 +641,8 @@ def _build_parts(
 
 @_with_debug_logging
 def render(element_html: str | bytes, data: dict[str, Any]) -> str:
-    order_blocks_html, _dropdowns, problem_statement = _build_parts(element_html, data)
+    element = lxml.html.fragment_fromstring(element_html)
+    order_blocks_html, _dropdowns, problem_statement = _build_parts(element, data)
     if problem_statement is None:
         return order_blocks_html
     return _render_template(
@@ -640,7 +656,9 @@ def render(element_html: str | bytes, data: dict[str, Any]) -> str:
 
 @_with_debug_logging
 def prepare(element_html: str | bytes, data: dict[str, Any]) -> None:
-    order_blocks_html, dropdowns, _problem_statement = _build_parts(element_html, data)
+    element = lxml.html.fragment_fromstring(element_html)
+    pl.get_boolean_attrib(element, "grade-as-one", False)
+    order_blocks_html, dropdowns, _problem_statement = _build_parts(element, data)
     _load_element_controller("pl-order-blocks").prepare(order_blocks_html, data)
     multiple_choice = _load_element_controller("pl-multiple-choice")
     for dropdown in dropdowns:
@@ -649,30 +667,92 @@ def prepare(element_html: str | bytes, data: dict[str, Any]) -> None:
 
 @_with_debug_logging
 def parse(element_html: str | bytes, data: dict[str, Any]) -> None:
-    order_blocks_html, dropdowns, _problem_statement = _build_parts(element_html, data)
-    _load_element_controller("pl-order-blocks").parse(order_blocks_html, data)
-    multiple_choice = _load_element_controller("pl-multiple-choice")
-    for dropdown in dropdowns:
-        multiple_choice.parse(_render_multiple_choice(dropdown), data)
-
     element = lxml.html.fragment_fromstring(element_html)
     answers_name = cast(str, _get_string_attrib(element, "answers-name"))
-    _validate_selected_dropdowns(answers_name, dropdowns, data)
+    grade_as_one = pl.get_boolean_attrib(element, "grade-as-one", False)
+    order_blocks_html, dropdowns, _problem_statement = _build_parts(element, data)
+    _load_element_controller("pl-order-blocks").parse(order_blocks_html, data)
+
+    if grade_as_one and answers_name in data["format_errors"]:
+        return
+    selected_blocks = data["submitted_answers"].get(answers_name, [])
+    selected_names: set[str] = set()
+    if grade_as_one:
+        selected_names = _whole_proof_dropdown_names(
+            element, answers_name, selected_blocks, dropdowns, data
+        )
+    elif answers_name not in data["format_errors"]:
+        selected_names = _selected_dropdown_answer_names(selected_blocks, dropdowns)
+
+    multiple_choice = _load_element_controller("pl-multiple-choice")
+    for dropdown in dropdowns:
+        if not grade_as_one or dropdown.answers_name in selected_names:
+            multiple_choice.parse(_render_multiple_choice(dropdown), data)
+
+    _validate_selected_dropdowns(answers_name, selected_names, data)
 
 
 @_with_debug_logging
 def grade(element_html: str | bytes, data: dict[str, Any]) -> None:
-    order_blocks_html, dropdowns, _problem_statement = _build_parts(element_html, data)
+    element = lxml.html.fragment_fromstring(element_html)
+    order_blocks_html, dropdowns, _problem_statement = _build_parts(element, data)
     _load_element_controller("pl-order-blocks").grade(order_blocks_html, data)
     multiple_choice = _load_element_controller("pl-multiple-choice")
+
+    if not pl.get_boolean_attrib(element, "grade-as-one", False):
+        for dropdown in dropdowns:
+            multiple_choice.grade(_render_multiple_choice(dropdown), data)
+        return
+
+    answers_name = cast(str, _get_string_attrib(element, "answers-name"))
+    selected_names = _whole_proof_dropdown_names(
+        element, answers_name, data["submitted_answers"][answers_name], dropdowns, data
+    )
+    scores = data["partial_scores"]
     for dropdown in dropdowns:
+        name = dropdown.answers_name
+        if name not in selected_names:
+            scores.pop(name, None)
+            continue
         multiple_choice.grade(_render_multiple_choice(dropdown), data)
+        scores[name]["weight"] = 0
+        if scores[name]["score"] != 1:
+            scores[answers_name]["score"] = 0
 
 
 @_with_debug_logging
 def test(element_html: str | bytes, data: dict[str, Any]) -> None:
-    order_blocks_html, dropdowns, _problem_statement = _build_parts(element_html, data)
+    element = lxml.html.fragment_fromstring(element_html)
+    order_blocks_html, dropdowns, _problem_statement = _build_parts(element, data)
     _load_element_controller("pl-order-blocks").test(order_blocks_html, data)
     multiple_choice = _load_element_controller("pl-multiple-choice")
+
+    if not pl.get_boolean_attrib(element, "grade-as-one", False):
+        for dropdown in dropdowns:
+            multiple_choice.test(_render_multiple_choice(dropdown), data)
+        return
+
+    answers_name = cast(str, _get_string_attrib(element, "answers-name"))
+    raw_name = f"{answers_name}-input"
+    if data["test_type"] == "invalid":
+        # An empty list is valid when allow-blank is enabled.
+        data["raw_submitted_answers"][raw_name] = "null"
+        return
+
+    selected_blocks = json.loads(data["raw_submitted_answers"][raw_name])
+    if not selected_blocks and not pl.get_boolean_attrib(element, "allow-blank", False):
+        # The ordering controller's incorrect test removes the first block.
+        data["format_errors"][answers_name] = "No proof blocks were submitted."
+        data["partial_scores"].pop(answers_name, None)
+        return
+
+    selected_names = _whole_proof_dropdown_names(
+        element, answers_name, selected_blocks, dropdowns, data
+    )
+    # Keep submitted dropdowns correct so the incorrect test exercises ordering.
+    dropdown_test_data = {**data, "test_type": "correct"}
     for dropdown in dropdowns:
-        multiple_choice.test(_render_multiple_choice(dropdown), data)
+        name = dropdown.answers_name
+        if name in selected_names:
+            multiple_choice.test(_render_multiple_choice(dropdown), dropdown_test_data)
+            data["partial_scores"][name]["weight"] = 0
